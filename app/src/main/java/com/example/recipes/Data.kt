@@ -5,6 +5,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -12,6 +22,8 @@ import kotlinx.serialization.json.Json
 @Serializable data class Ing(val name: String, val qty: Double = 0.0, val unit: String = "")
 @Serializable data class Recipe(val id: Long, val title: String, val ings: List<Ing>, val steps: String, val saved: Boolean = false)
 @Serializable data class Store(val recipes: List<Recipe>, val plan: Map<Int, List<Long>> = emptyMap(), val bought: Set<String> = emptySet())
+
+data class Online(val source: String, val title: String, val ings: List<Ing>, val steps: String)
 
 val DAYS = listOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 private val json = Json { ignoreUnknownKeys = true }
@@ -24,7 +36,7 @@ fun parseIng(line: String): Ing? {
 }
 
 fun fmtIng(i: Ing): String =
-    if (i.qty <= 0) "" else (if (i.qty % 1.0 == 0.0) i.qty.toLong().toString() else i.qty.toString()) + " " + i.unit
+    if (i.qty <= 0) i.unit else (if (i.qty % 1.0 == 0.0) i.qty.toLong().toString() else i.qty.toString()) + " " + i.unit
 
 fun shoppingList(s: Store): List<Ing> =
     s.plan.values.flatten().mapNotNull { id -> s.recipes.find { it.id == id } }
@@ -48,6 +60,38 @@ class VM(app: Application) : AndroidViewModel(app) {
     )
         private set
 
+    var online by mutableStateOf<List<Online>>(emptyList())
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var onlineMsg by mutableStateOf<String?>(null)
+        private set
+
+    fun searchOnline(q: String) {
+        if (q.isBlank()) return
+        viewModelScope.launch {
+            loading = true; onlineMsg = null
+            val (a, b) = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val x = async { runCatching { mealDb(q) } }
+                    val y = async { runCatching { dummyJson(q) } }
+                    x.await() to y.await()
+                }
+            }
+            online = a.getOrDefault(emptyList()) + b.getOrDefault(emptyList())
+            onlineMsg = when {
+                a.isFailure && b.isFailure -> "Нет соединения с интернетом"
+                online.isEmpty() -> "Ничего не найдено. Попробуйте запрос на английском, например: chicken"
+                else -> null
+            }
+            loading = false
+        }
+    }
+
+    fun importOnline(o: Online) = edit {
+        it.copy(recipes = it.recipes + Recipe(System.currentTimeMillis(), o.title, o.ings, o.steps, saved = true))
+    }
+
     private fun edit(f: (Store) -> Store) { data = f(data); prefs.edit().putString("d", json.encodeToString(data)).apply() }
 
     fun add(title: String, ings: List<Ing>, steps: String) =
@@ -59,4 +103,50 @@ class VM(app: Application) : AndroidViewModel(app) {
         s.copy(plan = s.plan + (day to if (id in cur) cur - id else cur + id))
     }
     fun toggleBought(k: String) = edit { it.copy(bought = if (k in it.bought) it.bought - k else it.bought + k) }
+}
+
+
+// ---------- Онлайн-источники ----------
+private fun enc(s: String) = URLEncoder.encode(s.trim(), "UTF-8")
+
+private fun httpGet(url: String): String {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.connectTimeout = 8000; c.readTimeout = 8000
+    return try { c.inputStream.bufferedReader().readText() } finally { c.disconnect() }
+}
+
+private fun measure(name: String, m: String): Ing {
+    Regex("^(\\d+)\\s+(\\d+)/(\\d+)\\s*(.*)$").find(m)?.let {
+        val (a, b, c, u) = it.destructured
+        return Ing(name, a.toDouble() + b.toDouble() / c.toDouble(), u)
+    }
+    val x = Regex("^(\\d+(?:[.,]\\d+)?|\\d+/\\d+)\\s*(.*)$").find(m) ?: return Ing(name, 0.0, m)
+    val n = x.groupValues[1]
+    val q = if ("/" in n) n.split("/").let { it[0].toDouble() / it[1].toDouble() } else n.replace(',', '.').toDouble()
+    return Ing(name, q, x.groupValues[2])
+}
+
+private fun clean(s: String) = s.trim().let { if (it == "null") "" else it }
+
+private fun mealDb(q: String): List<Online> {
+    val arr = JSONObject(httpGet("https://www.themealdb.com/api/json/v1/1/search.php?s=${enc(q)}")).optJSONArray("meals") ?: return emptyList()
+    return (0 until arr.length()).map {
+        val m = arr.getJSONObject(it)
+        val ings = (1..20).mapNotNull { i ->
+            val n = clean(m.optString("strIngredient$i"))
+            if (n.isEmpty()) null else measure(n, clean(m.optString("strMeasure$i")))
+        }
+        Online("TheMealDB", m.optString("strMeal"), ings, clean(m.optString("strInstructions")))
+    }
+}
+
+private fun dummyJson(q: String): List<Online> {
+    val arr = JSONObject(httpGet("https://dummyjson.com/recipes/search?q=${enc(q)}")).optJSONArray("recipes") ?: return emptyList()
+    return (0 until arr.length()).map {
+        val r = arr.getJSONObject(it)
+        val ia = r.getJSONArray("ingredients"); val sa = r.getJSONArray("instructions")
+        Online("DummyJSON", r.getString("name"),
+            (0 until ia.length()).map { i -> Ing(ia.getString(i)) },
+            (0 until sa.length()).joinToString("\n") { i -> "${i + 1}. " + sa.getString(i) })
+    }
 }

@@ -17,6 +17,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -76,19 +79,59 @@ fun RCard(r: Recipe, vm: VM, sub: String = "${r.ings.size} ингредиент�
 @Composable
 fun Recipes(vm: VM, onOpen: (Long) -> Unit) {
     var q by remember { mutableStateOf("") }
-    var fav by remember { mutableStateOf(false) }
+    var mode by remember { mutableIntStateOf(0) } // 0 все, 1 библиотека, 2 интернет
+    var shown by remember { mutableStateOf<Online?>(null) }
     val list = vm.data.recipes.filter { r ->
-        (!fav || r.saved) && (r.title.contains(q, true) || r.ings.any { it.name.contains(q, true) })
+        (mode != 1 || r.saved) && (r.title.contains(q, true) || r.ings.any { it.name.contains(q, true) })
     }
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), label = { Text("Поиск рецептов") }, singleLine = true)
+        OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(),
+            label = { Text(if (mode == 2) "Поиск в интернете (по-английски)" else "Поиск рецептов") }, singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { if (mode == 2) vm.searchOnline(q) }),
+            trailingIcon = { if (mode == 2) IconButton(onClick = { vm.searchOnline(q) }) { Icon(Icons.Default.Search, "Найти") } })
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = !fav, onClick = { fav = false }, label = { Text("Все") })
-            FilterChip(selected = fav, onClick = { fav = true }, label = { Text("Библиотека") })
+            FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("Все") })
+            FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("Библиотека") })
+            FilterChip(selected = mode == 2, onClick = { mode = 2 }, label = { Text("Интернет") })
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 80.dp)) {
-            items(list, key = { it.id }) { RCard(it, vm, onOpen = onOpen) }
+        if (mode == 2) {
+            if (vm.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            vm.onlineMsg?.let { Text(it) }
+            if (!vm.loading && vm.online.isEmpty() && vm.onlineMsg == null)
+                Text("Введите запрос и нажмите лупу. Источники: TheMealDB, DummyJSON.")
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(vm.online) { o ->
+                    ElevatedCard(onClick = { shown = o }, Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(o.title, style = MaterialTheme.typography.titleMedium)
+                            Text("${o.source} · ${o.ings.size} ингредиентов", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 80.dp)) {
+                items(list, key = { it.id }) { RCard(it, vm, onOpen = onOpen) }
+            }
         }
+    }
+    shown?.let { o ->
+        AlertDialog(
+            onDismissRequest = { shown = null },
+            title = { Text(o.title) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Источник: ${o.source}", style = MaterialTheme.typography.bodySmall)
+                    Text("Ингредиенты", style = MaterialTheme.typography.titleSmall)
+                    o.ings.forEach { Text("• ${it.name} ${fmtIng(it)}") }
+                    Text("Приготовление", style = MaterialTheme.typography.titleSmall)
+                    Text(o.steps)
+                }
+            },
+            confirmButton = { TextButton(onClick = { vm.importOnline(o); shown = null }) { Text("Сохранить в библиотеку") } },
+            dismissButton = { TextButton(onClick = { shown = null }) { Text("Закрыть") } }
+        )
     }
 }
 
